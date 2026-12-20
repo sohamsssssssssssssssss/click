@@ -1,5 +1,6 @@
 import os
 import pathlib
+import shutil
 import stat
 import subprocess
 import sys
@@ -7,11 +8,7 @@ from collections import namedtuple
 from contextlib import nullcontext
 from decimal import Decimal
 from fractions import Fraction
-from functools import partial
 from io import StringIO
-from pathlib import Path
-from tempfile import tempdir
-from unittest.mock import patch
 
 import pytest
 
@@ -332,8 +329,7 @@ EchoViaPagerTest = namedtuple(
         EchoViaPagerTest(
             description="Exception in generator function argument",
             test_input=lambda: _test_gen_func_fails,
-            # Because generator throws early on, the pager did not have
-            # a chance yet to write the file.
+            # Terminating the pager discards its buffered input.
             expected_pager="",
             expected_stdout="",
             expected_stderr="",
@@ -341,7 +337,7 @@ EchoViaPagerTest = namedtuple(
         ),
         EchoViaPagerTest(
             description="Exception in generator argument",
-            test_input=lambda: _test_gen_func_fails,
+            test_input=lambda: _test_gen_func_fails(),
             # Because generator throws early on, the pager did not have a
             # chance yet to write the file.
             expected_pager="",
@@ -380,8 +376,42 @@ EchoViaPagerTest = namedtuple(
     ],
 )
 def test_echo_via_pager(monkeypatch, capfd, pager_cmd, test):
-    monkeypatch.setitem(os.environ, "PAGER", pager_cmd)
+    monkeypatch.setenv("PAGER", pager_cmd)
     monkeypatch.setattr(click._termui_impl, "isatty", lambda x: True)
+
+    pager_path = f"/test-bin/{pager_cmd.strip()}"
+    pager = ""
+    terminated = False
+    waited = False
+
+    class PagerInput(StringIO):
+        def close(self):
+            nonlocal pager
+            if not self.closed and not terminated:
+                pager = self.getvalue()
+            super().close()
+
+    class PagerProcess:
+        def __init__(self, args, *, stdin, **kwargs):
+            assert args == [pager_path]
+            assert stdin == subprocess.PIPE
+            self.stdin = PagerInput()
+
+        def terminate(self):
+            nonlocal terminated
+            assert not self.stdin.closed
+            terminated = True
+
+        def wait(self):
+            nonlocal waited
+            assert self.stdin.closed
+            waited = True
+            return 0
+
+    monkeypatch.setattr(
+        shutil, "which", lambda cmd: pager_path if cmd == pager_cmd.strip() else None
+    )
+    monkeypatch.setattr(subprocess, "Popen", PagerProcess)
 
     test_input = test.test_input()
     expected_pager = test.expected_pager
@@ -391,21 +421,13 @@ def test_echo_via_pager(monkeypatch, capfd, pager_cmd, test):
 
     check_raise = pytest.raises(expected_error) if expected_error else nullcontext()
 
-    pager_out_tmp = Path(tempdir) / "pager_out.txt"
-    pager_out_tmp.unlink(missing_ok=True)
-    with pager_out_tmp.open("w") as f:
-        force_subprocess_stdout = patch.object(
-            subprocess,
-            "Popen",
-            partial(subprocess.Popen, stdout=f),
-        )
-        with force_subprocess_stdout:
-            with check_raise:
-                click.echo_via_pager(test_input)
+    with check_raise:
+        click.echo_via_pager(test_input)
 
     out, err = capfd.readouterr()
 
-    pager = pager_out_tmp.read_text()
+    assert waited
+    assert terminated == (expected_error is RuntimeError)
 
     assert pager == expected_pager, (
         f"Unexpected pager output in test case '{test.description}'"
